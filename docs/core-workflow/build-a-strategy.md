@@ -204,7 +204,10 @@ print(states)
 - **Latency is set per instrument** in `SimulatorConfig`:
   `submit_latency_to_md_ms`, `cancel_latency_to_md_ms`,
   `modify_latency_to_md_ms`, and `fill_delta_vs_md_ms` (`_to_md_` means latency
-  relative to market-data arrival; all `0` by default).
+  relative to market-data arrival). Submit and cancel latency are required:
+  `0` is the most optimistic latency the simulator models, so it is never
+  assumed, though it can still be set. Modify latency defaults to cancel
+  latency, and `fill_delta_vs_md_ms` to `0`.
   On Hyperliquid, Binance perps, Bitget, Bybit, and OKX, `clock="venue"` matches on
   the venue's own time instead, with
   `response_latency_ms` from the venue to the Strategy; see
@@ -274,7 +277,11 @@ batch = StrategySimulationBatch(
     market_data_root=repo / "tests/fixtures/market_data",
     start_ns=1792421220000000000,
     end_ns=1792421820000000000,
-    simulator=SimulatorConfig("KURU2.MONUSDC"),
+    simulator=SimulatorConfig(
+        "KURU2.MONUSDC",
+        submit_latency_to_md_ms=400,
+        cancel_latency_to_md_ms=400,
+    ),
     instruments=["KURU2.MONUSDC"],
     tick_sizes={"KURU2.MONUSDC": 0.000001},
 )

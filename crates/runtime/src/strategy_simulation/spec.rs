@@ -452,9 +452,11 @@ fn load_strategy_config(config_path: &Path, strategy_path: &Path) -> Result<Stra
 #[serde(deny_unknown_fields)]
 pub(crate) struct SimulatorSpec {
     pub(crate) instrument: InstrumentId,
-    #[serde(default)]
+    // Submit and cancel latency are required, like the fees of an instrument
+    // with no default: 0 is the most optimistic latency the simulator models,
+    // and assuming it would overstate fills and PnL unnoticed. 0 is still
+    // valid when written.
     pub(crate) submit_latency_to_md_ms: u64,
-    #[serde(default)]
     pub(crate) cancel_latency_to_md_ms: u64,
     #[serde(default)]
     pub(crate) modify_latency_to_md_ms: Option<u64>,
@@ -628,7 +630,10 @@ mod tests {
                       "end_ns": 2,
                       "default_tick_size": 0.000001,
                       {rules}
-                      "simulators": [{{"instrument": "CRYSTAL.MONUSDC"}}, {{"instrument": "KURU2.MONUSDC"}}],
+                      "simulators": [
+                        {{"instrument": "CRYSTAL.MONUSDC", {ZERO_LATENCIES}}},
+                        {{"instrument": "KURU2.MONUSDC", {ZERO_LATENCIES}}}
+                      ],
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -685,7 +690,7 @@ mod tests {
                       "end_ns": 2,
                       "default_tick_size": 0.001,
                       {rules}
-                      "simulators": [{{"instrument": "{instrument}"}}],
+                      "simulators": [{{"instrument": "{instrument}", {ZERO_LATENCIES}}}],
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -741,7 +746,7 @@ mod tests {
                       "end_ns": 2,
                       "default_tick_size": 0.000001,
                       {rules},
-                      "simulator": {{"instrument": "KURU1.MONUSDC"}},
+                      "simulator": {{"instrument": "KURU1.MONUSDC", {ZERO_LATENCIES}}},
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -789,7 +794,7 @@ mod tests {
                       "start_ns": 1,
                       "end_ns": 2,
                       "default_tick_size": 0.000001,
-                      "simulator": {{"instrument": "KURU1.MONUSDC"}},
+                      "simulator": {{"instrument": "KURU1.MONUSDC", {ZERO_LATENCIES}}},
                       "strategy_cases": [{cases}]
                     }}"#
                 ),
@@ -841,7 +846,9 @@ mod tests {
               "end_ns": 2,
               "default_tick_size": 0.000001,
               "simulator": {
-                "instrument": "KURU1.MONUSDC"
+                "instrument": "KURU1.MONUSDC",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
               },
               "output": {
                 "actions_csv": "actions.csv",
@@ -878,7 +885,9 @@ mod tests {
               "end_ns": 2,
               "default_tick_size": 0.000001,
               "simulator": {
-                "instrument": "KURU1.MONUSDC"
+                "instrument": "KURU1.MONUSDC",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
               },
               "strategy_cases": [
                 {
@@ -935,11 +944,13 @@ mod tests {
               "simulators": [
                 {
                   "instrument": "KURU1.MONUSDC",
-                  "submit_latency_to_md_ms": 1
+                  "submit_latency_to_md_ms": 1,
+                  "cancel_latency_to_md_ms": 0
                 },
                 {
                   "instrument": "CRYSTAL.MONUSDC",
-                  "submit_latency_to_md_ms": 2
+                  "submit_latency_to_md_ms": 2,
+                  "cancel_latency_to_md_ms": 0
                 }
               ],
               "output": {
@@ -977,7 +988,9 @@ mod tests {
               "default_tick_size": 0.000001,
               "not_a_field": true,
               "simulator": {
-                "instrument": "KURU1.MONUSDC"
+                "instrument": "KURU1.MONUSDC",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
               },
               "output": {
                 "actions_csv": "actions.csv",
@@ -1060,8 +1073,8 @@ mod tests {
               "default_tick_size": 0.01,
               "fees_bps": {{"{pm}": {{"maker": 0, "taker": 0}}}},
               "simulators": [
-                {{"instrument": "KURU1.MONUSDC"}},
-                {{"instrument": "{pm}"}}
+                {{"instrument": "KURU1.MONUSDC", {ZERO_LATENCIES}}},
+                {{"instrument": "{pm}", {ZERO_LATENCIES}}}
               ],
               "output": {{
                 "actions_csv": "actions.csv",
@@ -1128,6 +1141,12 @@ mod tests {
         } else {
             format!(", {fields}")
         };
+        // Each required latency `fields` leaves out, as 0.
+        let latencies: String = ["submit_latency_to_md_ms", "cancel_latency_to_md_ms"]
+            .into_iter()
+            .filter(|field| !fields.contains(field))
+            .map(|field| format!(r#", "{field}": 0"#))
+            .collect();
         let dir = test_dir("second-simulator-venue");
         let strategy_path = dir.join("strategy.json");
         let simulation_path = dir.join("simulation.json");
@@ -1143,8 +1162,8 @@ mod tests {
               "end_ns": 2,
               "default_tick_size": 0.000001,
               "simulators": [
-                {{"instrument": "KURU1.MONUSDC"}},
-                {{"instrument": "{instrument}"{fields}}}
+                {{"instrument": "KURU1.MONUSDC", {ZERO_LATENCIES}}},
+                {{"instrument": "{instrument}"{latencies}{fields}}}
               ],
               "output": {{
                 "actions_csv": "actions.csv",
@@ -1160,11 +1179,45 @@ mod tests {
         spec
     }
 
+    /// The request latencies every simulator must give, here 0.
+    const ZERO_LATENCIES: &str = r#""submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0"#;
+
+    /// 0 is the most optimistic latency the simulator models, so a simulator
+    /// must give its submit and cancel latency rather than assume it. 0 is
+    /// still valid when written.
+    #[test]
+    fn a_simulator_must_give_its_submit_and_cancel_latency() {
+        let zero = serde_json::json!({
+            "instrument": "KURU2.MONUSDC",
+            "submit_latency_to_md_ms": 0,
+            "cancel_latency_to_md_ms": 0
+        });
+        let simulator = serde_json::from_value::<SimulatorSpec>(zero.clone()).unwrap();
+        assert_eq!(simulator.submit_latency_to_md_ms, 0);
+        assert_eq!(simulator.cancel_latency_to_md_ms, 0);
+        for missing in ["submit_latency_to_md_ms", "cancel_latency_to_md_ms"] {
+            let mut json = zero.clone();
+            json.as_object_mut().unwrap().remove(missing);
+            let error = serde_json::from_value::<SimulatorSpec>(json).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("missing field `{missing}`")),
+                "{error}"
+            );
+        }
+    }
+
     fn simulators(instruments: &[&str]) -> Vec<SimulatorSpec> {
         instruments
             .iter()
             .map(|instrument| {
-                serde_json::from_value(serde_json::json!({ "instrument": instrument })).unwrap()
+                serde_json::from_value(serde_json::json!({
+                    "instrument": instrument,
+                    "submit_latency_to_md_ms": 0,
+                    "cancel_latency_to_md_ms": 0
+                }))
+                .unwrap()
             })
             .collect()
     }
@@ -1247,7 +1300,11 @@ mod tests {
             (Some("standard"), LIGHTER_STANDARD_FEE_BPS),
             (Some("plus"), LIGHTER_PLUS_FEE_BPS),
         ] {
-            let mut spec_json = serde_json::json!({ "instrument": "LIGHTER.BTCUSDCP" });
+            let mut spec_json = serde_json::json!({
+                "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
+            });
             if let Some(account_type) = account_type {
                 spec_json["account_type"] = serde_json::json!(account_type);
             }
@@ -1260,6 +1317,8 @@ mod tests {
         let standard: Vec<SimulatorSpec> = vec![
             serde_json::from_value(serde_json::json!({
                 "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0,
                 "account_type": "standard"
             }))
             .unwrap(),

@@ -22,8 +22,11 @@ JsonObject = dict[str, Any]
 @dataclass(frozen=True)
 class SimulatorConfig:
     instrument: str
-    submit_latency_to_md_ms: int = 0
-    cancel_latency_to_md_ms: int = 0
+    # Required, like the fees of an instrument with no default: 0 is the most
+    # optimistic latency the simulator models, and assuming it would overstate
+    # fills and PnL. Set what the live host measures, or 0 on purpose.
+    submit_latency_to_md_ms: int
+    cancel_latency_to_md_ms: int
     modify_latency_to_md_ms: int | None = None
     fill_delta_vs_md_ms: int = 0
     # On a level venue, the share of a level's cancel that was ahead of an

@@ -747,7 +747,7 @@ class HistoricalResearchTests(unittest.TestCase):
                 start_ns=1782018000000000000,
                 end_ns=1782018300000000000,
                 output=output,
-                simulator=SimulatorConfig("KURU1.MONUSDC"),
+                simulator=SimulatorConfig("KURU1.MONUSDC", 0, 0),
                 instruments=["KURU1.MONUSDC", "COINBASE.MONUSD"],
                 tick_sizes={"KURU1.MONUSDC": 0.000001},
             )
@@ -961,7 +961,7 @@ class HistoricalResearchTests(unittest.TestCase):
                 market_data_root=Path("/local/market_data"),
                 start_ns=1782018000000000000,
                 end_ns=1782018300000000000,
-                simulator=SimulatorConfig("KURU1.MONUSDC"),
+                simulator=SimulatorConfig("KURU1.MONUSDC", 0, 0),
                 instruments=["KURU1.MONUSDC", "COINBASE.MONUSD"],
                 tick_sizes={"KURU1.MONUSDC": 0.000001},
                 config_json=root / "simulation.json",

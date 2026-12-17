@@ -549,11 +549,14 @@ fn sim_config_validation_and_cli_parsing() {
         assert!(err.to_string().contains("--live-sim"), "{bad_mode}: {err}");
     }
 
-    // Starting position & fee override load cleanly
+    // Starting position & fee override load cleanly, with latencies given
+    // as 0.
     let runtime = build_sim_runtime(
         lighter_runtime_config_json(),
         Some(
             r#"{
+                "default_submit_latency_to_md_ms": 0,
+                "default_cancel_latency_to_md_ms": 0,
                 "starting_positions": { "LIGHTER.ETHUSDCP": 1.25 },
                 "fees_bps": { "LIGHTER.ETHUSDCP": { "maker": 0.0, "taker": 2.0 } }
             }"#,
@@ -582,7 +585,8 @@ fn sim_config_validation_and_cli_parsing() {
     assert!(prod_id_err.to_string().contains("--prod-strategy-id"));
 
     // Unknown field, negative fill delta, non-positive max_feed_age_seconds,
-    // duplicate simulator, and unknown instrument are rejected.
+    // duplicate simulator, unknown instrument, and a missing submit or cancel
+    // latency are rejected.
     let config = RuntimeConfig::from_json(lighter_runtime_config_json()).unwrap();
     for (label, body, expected_fragment) in [
         (
@@ -620,6 +624,24 @@ fn sim_config_validation_and_cli_parsing() {
             r#"{ "starting_positions": { "KURU2.MONUSDC": 1.0 } }"#,
             "KURU2.MONUSDC",
         ),
+        (
+            "no_latencies",
+            r#"{}"#,
+            "no submit latency for LIGHTER.ETHUSDCP",
+        ),
+        (
+            "no_cancel_latency",
+            r#"{ "default_submit_latency_to_md_ms": 50 }"#,
+            "no cancel latency for LIGHTER.ETHUSDCP",
+        ),
+        (
+            "no_submit_latency_for_the_instrument",
+            r#"{
+                "default_cancel_latency_to_md_ms": 50,
+                "simulators": [{ "instrument": "LIGHTER.ETHUSDCP", "cancel_latency_to_md_ms": 40 }]
+            }"#,
+            "no submit latency for LIGHTER.ETHUSDCP",
+        ),
     ] {
         let path = write_temp_sim_config(label, body);
         let sink = open_post_trade_sink(&config, &test_output()).unwrap();
@@ -639,6 +661,17 @@ fn sim_config_validation_and_cli_parsing() {
             "{label}: expected {expected_fragment:?} in {err}"
         );
     }
+
+    // Without --sim-config there are no latencies either.
+    let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+    let err = live_sim_runtime(&config, sink, None, &SignalRegistry::with_builtins())
+        .err()
+        .expect("--live-sim without latencies should have failed");
+    assert!(
+        err.to_string()
+            .contains("no submit latency for LIGHTER.ETHUSDCP"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -775,7 +808,10 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
     use crate::bot::live::{OVERDUE_TIMER_PREEMPT_NS, overdue_timer_preempts_feed};
 
     let clock = SimulatedClock::install(BASE_NS);
-    let mut runtime = build_sim_runtime(lighter_runtime_config_json(), None);
+    let mut runtime = build_sim_runtime(
+        lighter_runtime_config_json(),
+        Some(r#"{ "default_submit_latency_to_md_ms": 50, "default_cancel_latency_to_md_ms": 50 }"#),
+    );
     assert!(runtime.runner.venue.prioritizes_overdue_timers());
 
     assert!(!overdue_timer_preempts_feed(

@@ -178,10 +178,13 @@ target/release/monte_bot \
   --initial-strategy-mode normal
 ```
 
-Optional `--sim-config` JSON (defaults to `50 ms` order latencies, `0 ms` fill
-delta, backlog recovery disabled, and each venue's default maker/taker fees in
-`bps` — passive resting-order vs. aggressive spread-crossing fees, where
-`1 bps = 0.01%` — from `monte_venues::fees` when omitted):
+The `--sim-config` JSON must give every traded instrument a submit and a
+cancel latency, its own or the `default_*` one, as a historical simulation's
+spec must (`0` is allowed but never assumed). Everything else is optional
+(defaults to `0 ms` fill delta, backlog recovery disabled, and each venue's
+default maker/taker fees in `bps` — passive resting-order vs. aggressive
+spread-crossing fees, where `1 bps = 0.01%` — from `monte_venues::fees` when
+omitted):
 
 ```json
 {

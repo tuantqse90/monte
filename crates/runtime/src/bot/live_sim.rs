@@ -17,11 +17,12 @@ use monte_simulator::{
 use monte_strategy::OrderSizeRules;
 use serde::Deserialize;
 
-const DEFAULT_SIM_LATENCY_MS: u64 = 50;
 const MIN_SIM_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Optional JSON file passed via `--sim-config <PATH>` to customize latencies,
-/// fees, starting positions, and order size rules for `--live-sim`.
+/// JSON file passed via `--sim-config <PATH>`: latencies, fees, starting
+/// positions, and order size rules for `--live-sim`. Every traded instrument
+/// needs a submit and a cancel latency, its own or the default, as in a
+/// historical simulation's spec.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveSimConfig {
@@ -247,12 +248,8 @@ pub(super) fn live_sim_runtime(
     let fees = resolve_fees_for_instruments(&instruments, &sim_config.fees_bps)
         .map_err(|error| CliError::Usage(error.to_string()))?;
 
-    let default_submit_ms = sim_config
-        .default_submit_latency_to_md_ms
-        .unwrap_or(DEFAULT_SIM_LATENCY_MS);
-    let default_cancel_ms = sim_config
-        .default_cancel_latency_to_md_ms
-        .unwrap_or(DEFAULT_SIM_LATENCY_MS);
+    let default_submit_ms = sim_config.default_submit_latency_to_md_ms;
+    let default_cancel_ms = sim_config.default_cancel_latency_to_md_ms;
     let default_modify_ms = sim_config.default_modify_latency_to_md_ms;
     let default_fill_delta_ms = sim_config.default_fill_delta_vs_md_ms.unwrap_or(0);
 
@@ -264,7 +261,8 @@ pub(super) fn live_sim_runtime(
 
     let mut simulator_configs = Vec::with_capacity(instruments.len());
     let mut max_order_latency_ms = default_submit_ms
-        .max(default_cancel_ms)
+        .unwrap_or(0)
+        .max(default_cancel_ms.unwrap_or(0))
         .max(default_fill_delta_ms as u64);
     for instrument in &instruments {
         if !OrderBookExchangeSimulator::simulates(instrument) {
@@ -274,12 +272,18 @@ pub(super) fn live_sim_runtime(
             )));
         }
         let spec = per_instrument.get(instrument).copied();
-        let submit_ms = spec
-            .and_then(|s| s.submit_latency_to_md_ms)
-            .unwrap_or(default_submit_ms);
-        let cancel_ms = spec
-            .and_then(|s| s.cancel_latency_to_md_ms)
-            .unwrap_or(default_cancel_ms);
+        let submit_ms = required_latency(
+            spec.and_then(|s| s.submit_latency_to_md_ms)
+                .or(default_submit_ms),
+            instrument,
+            "submit",
+        )?;
+        let cancel_ms = required_latency(
+            spec.and_then(|s| s.cancel_latency_to_md_ms)
+                .or(default_cancel_ms),
+            instrument,
+            "cancel",
+        )?;
         let modify_ms = spec
             .and_then(|s| s.modify_latency_to_md_ms)
             .or(default_modify_ms)
@@ -335,6 +339,23 @@ pub(super) fn live_sim_runtime(
         config,
         shutdown_grace,
     )
+}
+
+/// `instrument`'s `request` (`submit` or `cancel`) latency, which must be
+/// set: 0 is the most optimistic latency the simulator models, and no one
+/// default suits every venue and host.
+fn required_latency(
+    latency_ms: Option<u64>,
+    instrument: &InstrumentId,
+    request: &str,
+) -> Result<u64, CliError> {
+    latency_ms.ok_or_else(|| {
+        CliError::Usage(format!(
+            "--live-sim has no {request} latency for {instrument}: set \
+             default_{request}_latency_to_md_ms or simulators[].{request}_latency_to_md_ms \
+             in --sim-config (0 is allowed)"
+        ))
+    })
 }
 
 fn load_sim_config(path: &Path) -> Result<LiveSimConfig, CliError> {
