@@ -17,6 +17,7 @@ pub(crate) mod continuation;
 mod databento;
 mod extended;
 pub mod fallback;
+pub mod funding;
 mod gate;
 pub(crate) mod generic;
 pub(crate) mod hellotrade;

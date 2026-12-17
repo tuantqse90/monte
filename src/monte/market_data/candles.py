@@ -1,4 +1,4 @@
-"""Download closed historical candles into a local research file."""
+"""Download closed historical candles, and perpetual funding, into local research files."""
 
 from __future__ import annotations
 
@@ -19,7 +19,14 @@ from monte._atomic_output import atomic_output
 # Fixed UTC intervals common to all four APIs.
 _MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "12h": 720, "1d": 1440}
 _PAGE_SIZE = {"BINANCE": 1000, "BYBIT": 1000, "OKX": 100, "HYPERLIQUID": 500}
+_FUNDING_PAGE_SIZE = {"BINANCE": 1000, "BYBIT": 200, "OKX": 400, "HYPERLIQUID": 500}
 _NS_PER_MS = 1_000_000
+_MINUTE_MS = 60_000
+_HOUR_MS = 3_600_000
+# The longest regular funding interval on these venues is 8 hours, and stamps
+# have trailed the funding time by up to 24 minutes. A missing 8-hour
+# settlement leaves at least 16 hours without one.
+_MAX_FUNDING_GAP_MS = 12 * _HOUR_MS
 
 
 def _request(url: str, *, body: dict | None = None, closed_through_ms: int | None = None, **params: Any) -> Any:
@@ -40,7 +47,7 @@ def _request(url: str, *, body: dict | None = None, closed_through_ms: int | Non
                 if closed_through_ms is not None:
                     date = response.headers.get("Date")
                     if not date or parsedate_to_datetime(date).timestamp() * 1000 < closed_through_ms:
-                        raise ValueError("server time does not confirm closed candles")
+                        raise ValueError("server time does not confirm a closed range")
             # Bybit and OKX can report throttling in a successful HTTP response.
             throttled = isinstance(page, dict) and (page.get("retCode") == 10006 or page.get("code") == "50011")
             if not throttled or attempt == 3:
@@ -152,6 +159,93 @@ def _page(
             yield opened, [row[key] for key in "ohlcv"]
 
 
+def _settlements(venue: str, base: str, first: int, last: int, closed_through_ms: int) -> Iterator[tuple[int, Any]]:
+    """Yield (stamp in ms, rate) for every settlement stamped in [first, last] ms."""
+    symbol = {"OKX": f"{base}-USDT-SWAP", "HYPERLIQUID": base}.get(venue, base + "USDT")
+    name = "OKX" if venue == "OKX" else venue.title()
+    size = _FUNDING_PAGE_SIZE[venue]
+    while True:
+        if venue == "BINANCE":
+            rows = _request(
+                "https://fapi.binance.com/fapi/v1/fundingRate",
+                closed_through_ms=closed_through_ms,
+                symbol=symbol,
+                startTime=first,
+                endTime=last,
+                limit=size,
+            )
+            if not isinstance(rows, list):
+                raise ValueError(f"Binance funding error {rows!r}")
+            page = [(row["symbol"], row["fundingTime"], row["fundingRate"]) for row in rows]
+        elif venue == "BYBIT":
+            response = _request(
+                "https://api.bybit.com/v5/market/funding/history",
+                closed_through_ms=closed_through_ms,
+                category="linear",
+                symbol=symbol,
+                startTime=first,
+                endTime=last,
+                limit=size,
+            )
+            if response["retCode"] != 0:
+                raise ValueError(f"Bybit funding error {response['retMsg']}")
+            if response["result"]["category"] != "linear":
+                raise ValueError("wrong Bybit funding market")
+            page = [
+                (row["symbol"], row["fundingRateTimestamp"], row["fundingRate"]) for row in response["result"]["list"]
+            ]
+        elif venue == "OKX":
+            # Both bounds are exclusive. realizedRate is the rate charged.
+            response = _request(
+                "https://www.okx.com/api/v5/public/funding-rate-history",
+                closed_through_ms=closed_through_ms,
+                instId=symbol,
+                before=first - 1,
+                after=last + 1,
+                limit=size,
+            )
+            if response["code"] != "0":
+                raise ValueError(f"OKX funding error {response['msg']}")
+            page = [(row["instId"], row["fundingTime"], row["realizedRate"]) for row in response["data"]]
+        else:
+            rows = _request(
+                "https://api.hyperliquid.xyz/info",
+                closed_through_ms=closed_through_ms,
+                body={"type": "fundingHistory", "coin": base, "startTime": first, "endTime": last},
+            )
+            if not isinstance(rows, list):
+                raise ValueError(f"Hyperliquid funding error {rows!r}")
+            page = [(row["coin"], row["time"], row["fundingRate"]) for row in rows]
+        stamps = [_timestamp(stamp) for _, stamp, _ in page]
+        for (market, _, rate), stamp in zip(page, stamps):
+            if market != symbol:
+                raise ValueError(f"wrong {name} funding market {market!r}")
+            # Also guarantees that the next page starts past this one.
+            if not first <= stamp <= last:
+                raise ValueError(f"unexpected {name} funding settlement at {stamp} ms")
+            yield stamp, rate
+        if len(page) < size:
+            return
+        # Binance and Hyperliquid answer oldest first, Bybit and OKX newest first.
+        if venue in ("BINANCE", "HYPERLIQUID"):
+            first = max(stamps) + 1
+        else:
+            last = min(stamps) - 1
+
+
+def _rate(stamp: int, value: Any) -> float:
+    rate = math.nan
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        try:
+            rate = float(value)
+        except ValueError:
+            pass
+    # No venue here charges anywhere near 100% in one settlement.
+    if not (math.isfinite(rate) and abs(rate) < 1):
+        raise ValueError(f"invalid funding rate at {stamp}")
+    return rate
+
+
 def _candle(opened: int, values: list) -> dict:
     if any(isinstance(v, bool) for v in values):
         raise ValueError(f"invalid OHLCV at {opened}")
@@ -206,4 +300,58 @@ def download_candles(
                 raise ValueError(f"{instrument} missing, duplicate or unexpected candles in [{start}, {end}) ms{hint}")
             for opened, values in rows:
                 print(json.dumps(_candle(opened, values), allow_nan=False), file=output)
+    return path
+
+
+def download_funding(
+    path: str | Path,
+    *,
+    instrument: str,
+    start_ns: int,
+    end_ns: int,
+) -> Path:
+    """Fetch the funding settled over the candles in [start_ns, end_ns), replacing path only after full coverage.
+
+    The file keeps each settlement's stamp. Replay charges a settlement at the
+    close of the candle that ends at or after its stamp rounded to the nearest
+    minute, so this fetches stamps from 30 s after start_ns to 30 s after end_ns.
+    """
+    venue, _, symbol = instrument.partition(".")
+    pattern = r"([A-Z0-9]+)USDCP" if venue == "HYPERLIQUID" else r"([A-Z0-9]+)USDTP"
+    match = re.fullmatch(pattern, symbol)
+    if venue not in _FUNDING_PAGE_SIZE or not match:
+        raise ValueError(f"funding needs a supported perpetual instrument, not {instrument!r}")
+    minute_ns = _MINUTE_MS * _NS_PER_MS
+    # A late settlement could still be missing within the hour.
+    if (
+        type(start_ns) is not int
+        or type(end_ns) is not int
+        or not 0 <= start_ns < end_ns
+        or start_ns % minute_ns
+        or end_ns % minute_ns
+        or end_ns + _HOUR_MS * _NS_PER_MS > time.time_ns()
+    ):
+        raise ValueError("expected a minute-aligned, nonempty range in UTC nanoseconds ending at least an hour ago")
+
+    start, end = start_ns // _NS_PER_MS, end_ns // _NS_PER_MS
+    half = _MINUTE_MS // 2
+    rows = sorted(_settlements(venue, match[1], start + half, end + half - 1, end + _HOUR_MS), key=lambda row: row[0])
+    settlements, minutes = [], [start]
+    for stamp, value in rows:
+        minute = (stamp + half) // _MINUTE_MS * _MINUTE_MS
+        if minute <= minutes[-1]:
+            raise ValueError(f"{instrument} duplicate funding settlement at {stamp} ms")
+        minutes.append(minute)
+        settlements.append(dict(time_ns=stamp * _NS_PER_MS, rate=_rate(stamp, value)))
+    for after, until in zip(minutes, [*minutes[1:], end]):
+        if until - after > _MAX_FUNDING_GAP_MS:
+            hint = " (OKX serves only about the last three months of funding)" if venue == "OKX" else ""
+            raise ValueError(f"{instrument} has no funding settlement for over 12 hours after {after} ms{hint}")
+
+    path = Path(path)
+    header = dict(instrument=instrument, start_ns=start_ns, end_ns=end_ns, settlements=len(settlements))
+    with atomic_output(path) as output:
+        print(json.dumps(header), file=output)
+        for settlement in settlements:
+            print(json.dumps(settlement, allow_nan=False), file=output)
     return path

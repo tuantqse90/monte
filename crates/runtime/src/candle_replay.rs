@@ -1,11 +1,13 @@
 //! Stream a local candle series through the shared SignalGraph. The Python
 //! wrapper supplies the config on stdin and publishes the CSV on success.
+//! A simulation can also read the instrument's funding file for the same range.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use monte_config::SignalConfig;
 use monte_core::{Candle, SignalId};
 use monte_engine::candles::sample_candle;
 use monte_market_data::replay::candles::CandleReader;
+use monte_market_data::replay::funding::FundingReader;
 use monte_signals::{SignalGraph, SignalRegistry, SignalValue};
 use monte_simulator::candles::CandleSimulator;
 use serde::Deserialize;
@@ -13,6 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
+use std::path::PathBuf;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,10 +32,18 @@ struct Simulation {
     slippage_bps: f64,
     taker_fee_bps: f64,
     max_participation: f64,
+    funding: Option<PathBuf>,
 }
 
 const RESULT_COLUMNS: &str =
     "target_position,fill_quantity,fill_price,fee_quote,slippage_quote,position,quote_pnl";
+const FUNDING_COLUMNS: &str = "funding_rate,funding_quote,funding_pnl";
+
+struct Simulated {
+    target: usize,
+    simulator: CandleSimulator,
+    funding: Option<FundingReader<BufReader<File>>>,
+}
 
 /// Run candle replay with the same registry for validation and evaluation.
 pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegistry) -> Result<()> {
@@ -45,6 +56,7 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegist
     let mut reader = CandleReader::new(BufReader::new(File::open(path)?))?;
     let instrument = reader.series().instrument.clone();
     let interval = reader.series().interval_ns;
+    let (start_ns, end_ns) = (reader.series().start_ns, reader.series().end_ns);
     registry
         .validation_registry()
         .validate_candle_signals(&config.signals)?;
@@ -61,7 +73,10 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegist
             !name.is_empty()
                 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 && name != "end_ns"
-                && !RESULT_COLUMNS.split(',').any(|column| column == name),
+                && !RESULT_COLUMNS
+                    .split(',')
+                    .chain(FUNDING_COLUMNS.split(','))
+                    .any(|column| column == name),
             "invalid or reserved output name {name:?}"
         );
         outputs.push(index(id)?);
@@ -73,7 +88,29 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegist
             spec.max_participation,
         )
         .map_err(|e| anyhow!(e))?;
-        Some((index(&spec.target_position)?, simulator))
+        let funding = match spec.funding {
+            Some(path) => {
+                let file = File::open(&path)
+                    .with_context(|| format!("cannot open funding file {}", path.display()))?;
+                let funding = FundingReader::new(BufReader::new(file))?;
+                let series = funding.series();
+                ensure!(
+                    series.instrument == instrument
+                        && (series.start_ns, series.end_ns) == (start_ns, end_ns),
+                    "funding file covers {} [{}, {}), expected the candle file's {instrument} [{start_ns}, {end_ns})",
+                    series.instrument,
+                    series.start_ns,
+                    series.end_ns
+                );
+                Some(funding)
+            }
+            None => None,
+        };
+        Some(Simulated {
+            target: index(&spec.target_position)?,
+            simulator,
+            funding,
+        })
     } else {
         None
     };
@@ -83,8 +120,11 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegist
     for name in config.outputs.keys() {
         write!(out, ",{name}")?;
     }
-    if simulation.is_some() {
+    if let Some(simulated) = &simulation {
         write!(out, ",{RESULT_COLUMNS}")?;
+        if simulated.funding.is_some() {
+            write!(out, ",{FUNDING_COLUMNS}")?;
+        }
     }
     writeln!(out)?;
 
@@ -101,7 +141,7 @@ fn write_row(
     out: &mut impl Write,
     graph: &SignalGraph,
     outputs: &[usize],
-    simulation: Option<&mut (usize, CandleSimulator)>,
+    simulation: Option<&mut Simulated>,
     candle: &Candle,
 ) -> Result<()> {
     let end_ns = graph.now_ns();
@@ -117,8 +157,8 @@ fn write_row(
             }
         }
     }
-    if let Some((index, simulator)) = simulation {
-        let snapshot = graph.signal_snapshot_by_index(*index).unwrap();
+    if let Some(simulated) = simulation {
+        let snapshot = graph.signal_snapshot_by_index(simulated.target).unwrap();
         let target = if snapshot.is_valid {
             Some(
                 snapshot
@@ -129,8 +169,13 @@ fn write_row(
         } else {
             None
         };
-        let result = simulator
-            .on_candle(candle, target)
+        let funding_rate = match simulated.funding.as_mut() {
+            Some(funding) => funding.rate_through(end_ns)?,
+            None => None,
+        };
+        let result = simulated
+            .simulator
+            .on_candle(candle, target, funding_rate)
             .map_err(|e| anyhow!("{e} at {end_ns}"))?;
         write!(out, ",")?;
         if let Some(target) = target {
@@ -145,6 +190,13 @@ fn write_row(
             ",{},{},{},{}",
             result.fee_quote, result.slippage_quote, result.position, result.quote_pnl
         )?;
+        if simulated.funding.is_some() {
+            write!(out, ",")?;
+            if let Some(rate) = funding_rate {
+                write!(out, "{rate}")?;
+            }
+            write!(out, ",{},{}", result.funding_quote, result.funding_pnl)?;
+        }
     }
     writeln!(out)?;
     Ok(())

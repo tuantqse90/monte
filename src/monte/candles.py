@@ -1,4 +1,4 @@
-"""Historical candle signal sampling and target-position simulation."""
+"""Historical candle signal sampling and target-position simulation, with optional funding."""
 
 from __future__ import annotations
 
@@ -10,20 +10,24 @@ import subprocess
 
 from monte._atomic_output import atomic_output
 from monte._cargo import CANDLE_REPLAY_BINARY_ENV, cargo_profile_args, cargo_target_args, prebuilt_binary_override
-from monte.market_data.candles import download_candles
+from monte.market_data.candles import download_candles, download_funding
 from monte.signals import Signal
 
-__all__ = ["CandleSimulation", "download_candles", "replay_candles"]
+__all__ = ["CandleSimulation", "download_candles", "download_funding", "replay_candles"]
 
 
 @dataclass(frozen=True)
 class CandleSimulation:
-    """Target in base units. Limit each change to a fraction of prior volume."""
+    """Target in base units. Limit each change to a fraction of prior volume.
+
+    funding: a file from download_funding for the same perpetual and range.
+    """
 
     target_position: Signal
     slippage_bps: float
     taker_fee_bps: float
     max_participation: float
+    funding: str | Path | None = None
 
 
 def replay_candles(
@@ -45,12 +49,18 @@ def replay_candles(
     spec = None
     if simulation is not None:
         roots.append(simulation.target_position)
+        funding = None if simulation.funding is None else Path(simulation.funding).resolve()
+        if funding == output_path.resolve():
+            raise ValueError("funding input and output must be different files")
         spec = dict(
             target_position=simulation.target_position.id,
             slippage_bps=simulation.slippage_bps,
             taker_fee_bps=simulation.taker_fee_bps,
             max_participation=simulation.max_participation,
         )
+        # Only when set, so a binary built before funding still reads the config.
+        if funding is not None:
+            spec["funding"] = str(funding)
     signals = {s.id: s.to_json() for root in roots for s in root.closure()}
     config = dict(
         signals=list(signals.values()),

@@ -27,6 +27,8 @@ Reads one field of the latest completed candle during
   clock-gated inputs keep the value seen in that row.
 - Candle replay rejects tick inputs, other instruments and mismatched clocks.
   Tick replay and live strategies reject `CandleField`.
+- Funding is not a field. A candle simulation charges it from a separate
+  [funding file](../core-workflow/candle-replay.md#funding).
 
 ## Python Usage
 
